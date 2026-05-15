@@ -220,23 +220,47 @@ def fetch_all_threats(cookie_file, xsrf, threat_type, start_ts, end_ts, box_id=N
     return results
 
 
+def is_nighttime(ts):
+    """判斷 Unix timestamp 是否落在夜間（本地時間 21:00–05:00）。"""
+    try:
+        hour = datetime.fromtimestamp(int(ts)).hour
+        return hour >= 21 or hour < 5
+    except Exception:
+        return False
+
+
 def analyze_threats(threats, threat_type):
     if not threats:
-        return {"count": 0, "top_src": [], "top_msgs": [], "blocked": 0, "logged": 0}
+        return {
+            "count": 0, "top_src": [], "top_msgs": [], "blocked": 0, "logged": 0,
+            "night": {"count": 0, "top_msgs": [], "top_src": []},
+        }
 
     from collections import Counter
     src_counter = Counter()
     msg_counter = Counter()
+    night_msg_counter = Counter()
+    night_src_counter = Counter()
     blocked = 0
     logged = 0
+    night_count = 0
 
     for t in threats:
-        src_counter[t.get("sip", "unknown")] += 1
-        msg_counter[t.get("msg", "unknown")] += 1
+        sip = t.get("sip", "unknown")
+        msg = t.get("msg", "unknown")
+        src_counter[sip] += 1
+        msg_counter[msg] += 1
         if t.get("act") == "BLOCK":
             blocked += 1
         else:
             logged += 1
+
+        # 夜間（21:00–05:00）獨立統計，優先用 ts 欄位，其次 time
+        ts_val = t.get("ts") or t.get("time")
+        if ts_val and is_nighttime(ts_val):
+            night_count += 1
+            night_msg_counter[msg] += 1
+            night_src_counter[sip] += 1
 
     return {
         "count": len(threats),
@@ -244,6 +268,11 @@ def analyze_threats(threats, threat_type):
         "logged": logged,
         "top_src": src_counter.most_common(5),
         "top_msgs": msg_counter.most_common(5),
+        "night": {
+            "count": night_count,
+            "top_msgs": night_msg_counter.most_common(3),
+            "top_src": night_src_counter.most_common(3),
+        },
     }
 
 
@@ -308,6 +337,7 @@ def main():
             ips_threats = fetch_all_threats(cookie_file, xsrf, "IPS", start_ts, end_ts, bid)
             wg_threats = fetch_all_threats(cookie_file, xsrf, "WG", start_ts, end_ts, bid)
             fw_threats = fetch_all_threats(cookie_file, xsrf, "FW", start_ts, end_ts, bid)
+            av_threats = fetch_all_threats(cookie_file, xsrf, "AV", start_ts, end_ts, bid)
 
             report["customers"].append({
                 "id": bid,
@@ -318,6 +348,7 @@ def main():
                 "IPS": analyze_threats(ips_threats, "IPS"),
                 "WG": analyze_threats(wg_threats, "WG"),
                 "FW": analyze_threats(fw_threats, "FW"),
+                "AV": analyze_threats(av_threats, "AV"),
             })
 
         if args.json:
@@ -337,7 +368,10 @@ def main():
                 print(f"  ├─ WG 惡意網頁：{c['WG']['count']} 筆（阻擋 {c['WG']['blocked']} / 記錄 {c['WG']['logged']}）")
                 for ip, cnt in c["WG"]["top_src"][:3]:
                     print(f"  │    [{cnt}次] {ip}")
-                print(f"  └─ FW 防火牆：{c['FW']['count']} 筆")
+                print(f"  ├─ FW 防火牆：{c['FW']['count']} 筆")
+                print(f"  └─ AV 防毒：{c['AV']['count']} 筆（阻擋 {c['AV']['blocked']} / 記錄 {c['AV']['logged']}）")
+                for msg, cnt in c["AV"]["top_msgs"][:3]:
+                    print(f"       [{cnt}次] {msg[:60]}")
 
     finally:
         if os.path.exists(cookie_file):
