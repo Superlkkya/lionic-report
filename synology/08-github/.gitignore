@@ -1,0 +1,4 @@
+# 帳密與輸出結果 — 永不上傳至 GitHub
+credentials.json
+logs/
+repo/
