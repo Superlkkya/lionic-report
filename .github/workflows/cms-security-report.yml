@@ -1,0 +1,138 @@
+name: Lionic CMS 資安分析
+
+on:
+  workflow_dispatch:
+    inputs:
+      customer:
+        description: '客戶名稱關鍵字（模糊比對）'
+        required: true
+        default: '瑞眾'
+      hours:
+        description: '分析時間範圍'
+        required: true
+        default: '168'
+        type: choice
+        options:
+          - '24'
+          - '72'
+          - '168'
+          - '336'
+  schedule:
+    # 每週一 08:00 台灣時間（UTC 00:00 週一）自動執行瑞眾週報
+    - cron: '0 0 * * 1'
+
+jobs:
+  analyze:
+    name: 撈取並分析 CMS 資安紀錄
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 取出程式碼
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 安裝相依套件
+        run: pip install pillow pilmoji
+
+      - name: 撈取資安紀錄
+        env:
+          LIONIC_CMS_URL: ${{ secrets.LIONIC_CMS_URL }}
+          LIONIC_GATEWAY_USER: ${{ secrets.LIONIC_GATEWAY_USER }}
+          LIONIC_GATEWAY_PASS: ${{ secrets.LIONIC_GATEWAY_PASS }}
+          LIONIC_CMS_USER: ${{ secrets.LIONIC_CMS_USER }}
+          LIONIC_CMS_PASS: ${{ secrets.LIONIC_CMS_PASS }}
+        run: |
+          CUSTOMER="${{ inputs.customer || '瑞眾' }}"
+          HOURS="${{ inputs.hours || '168' }}"
+          echo "正在撈取 ${CUSTOMER} 近 ${HOURS} 小時的資安紀錄..."
+          python3 scripts/fetch_logs.py \
+            --customer "${CUSTOMER}" \
+            --hours "${HOURS}" \
+            --json > /tmp/lionic_report_data.json
+          echo "撈取完成，資料大小：$(wc -c < /tmp/lionic_report_data.json) bytes"
+
+      - name: 產生資安圖卡
+        run: |
+          python3 scripts/generate_card.py \
+            --data /tmp/lionic_report_data.json \
+            --output /tmp/lionic_card.png
+          echo "圖卡已產出：$(ls -lh /tmp/lionic_card.png | awk '{print $5}')"
+        continue-on-error: true
+
+      - name: 輸出分析摘要
+        run: python3 scripts/summarize_report.py /tmp/lionic_report_data.json >> $GITHUB_STEP_SUMMARY
+
+      - name: 傳送 Telegram 通知
+        if: ${{ secrets.TELEGRAM_BOT_TOKEN != '' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'EOF'
+          import json, subprocess, os, pathlib, sys
+
+          data = json.loads(pathlib.Path('/tmp/lionic_report_data.json').read_text())
+          c = data['customers'][0]
+          nick = c['nick']
+          date_str = data['period']['end'][:10]
+          hours = data['period']['hours']
+          total = c['IPS']['count'] + c['WG']['count'] + c['FW']['count'] + c['AV']['count']
+          night = (c['IPS']['night']['count'] + c['WG']['night']['count'] +
+                   c['FW']['night']['count'] + c['AV']['night']['count'])
+          night_pct = round(night / total * 100) if total else 0
+
+          label = '日報' if hours <= 24 else '週報' if hours <= 168 else '雙週報'
+          caption = (
+              f'🛡️ 資安{label} — {nick}\n'
+              f'📅 {date_str}（近 {hours}h）\n'
+              f'IPS: {c["IPS"]["count"]:,}  WG: {c["WG"]["count"]:,}  '
+              f'FW: {c["FW"]["count"]:,}  AV: {c["AV"]["count"]:,}\n'
+              f'🌙 夜間事件：{night:,} 筆（{night_pct}%）'
+          )
+
+          token = os.environ['TELEGRAM_BOT_TOKEN']
+          chat_id = os.environ.get('TELEGRAM_CHAT_ID', '')
+          if not chat_id:
+              print('TELEGRAM_CHAT_ID 未設定，跳過', file=sys.stderr)
+              sys.exit(0)
+
+          card = pathlib.Path('/tmp/lionic_card.png')
+          if card.exists():
+              result = subprocess.run([
+                  'curl', '-s', '-X', 'POST',
+                  f'https://api.telegram.org/bot{token}/sendPhoto',
+                  '-F', f'chat_id={chat_id}',
+                  '-F', 'photo=@/tmp/lionic_card.png',
+                  '-F', f'caption={caption}'
+              ], capture_output=True, text=True)
+          else:
+              result = subprocess.run([
+                  'curl', '-s', '-X', 'POST',
+                  f'https://api.telegram.org/bot{token}/sendMessage',
+                  '-d', f'chat_id={chat_id}',
+                  '-d', f'text={caption}'
+              ], capture_output=True, text=True)
+
+          resp = json.loads(result.stdout)
+          if resp.get('ok'):
+              print('✅ Telegram 通知傳送成功')
+          else:
+              print(f'❌ 傳送失敗：{resp}', file=sys.stderr)
+              sys.exit(1)
+          EOF
+        continue-on-error: true
+
+      - name: 上傳報告 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lionic-report-${{ inputs.customer || '瑞眾' }}-${{ github.run_id }}
+          path: |
+            /tmp/lionic_report_data.json
+            /tmp/lionic_card.png
+          if-no-files-found: warn
+          retention-days: 30
